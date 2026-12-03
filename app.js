@@ -1,8 +1,8 @@
 'use strict';
 const $=id=>document.getElementById(id), S=IMU, E=new S.Estimator();
 const colors=['#55d9ff','#ffb365','#b5ef78'], axes=['X','Y','Z'];
-const el=Object.fromEntries(['mode','connect','demo','disconnect','apply','a','g','actual','status','window','pause','csv','cal','zero','zupt','clip','phase','av','vv','acc','vel'].map(x=>[x,$(x)]));
-let mode='off', serial=null, ticker=null, next=1, pending=null, active=null, rx=0, attempt=0;
+const el=Object.fromEntries(['mode','connect','ble','demo','disconnect','apply','a','g','actual','status','window','pause','csv','cal','zero','zupt','clip','phase','av','vv','acc','vel'].map(x=>[x,$(x)]));
+let mode='off', connection=null, ticker=null, next=1, pending=null, active=null, rx=0, attempt=0;
 let samples=[], base=0, rawTime=null, previousRange='', paused=null, lastPhase='', saturatedUntil=0, dirty=true;
 const maxKeep=16000;
 function status(str,bad=false){el.status.textContent=str;el.status.dataset.kind=bad?'bad':'';}
@@ -10,8 +10,8 @@ function phase(s){if(s!==lastPhase){lastPhase=s;el.phase.textContent=s;}}
 function reflect(){
   const ok=mode==='live'||mode==='demo';
   el.mode.dataset.mode=mode;
-  el.mode.querySelector('span').textContent={off:'尚未連線',wait:'等待裝置',live:'USB 已連線',demo:'模擬資料'}[mode];
-  el.connect.disabled=mode!=='off';el.demo.disabled=mode!=='off';el.disconnect.disabled=mode==='off';
+  el.mode.querySelector('span').textContent={off:'尚未連線',wait:'等待裝置',live:connection?.kind==='BLE'?'藍牙已連線':'USB 已連線',demo:'模擬資料'}[mode];
+  el.connect.disabled=el.ble.disabled=mode!=='off';el.demo.disabled=mode!=='off';el.disconnect.disabled=mode==='off';
   el.apply.disabled=!ok||!!pending||!active;el.a.disabled=el.g.disabled=mode==='wait'||!!pending;
   el.cal.disabled=el.zero.disabled=!ok;el.pause.disabled=!samples.length;
   el.csv.disabled=!samples.length;el.actual.textContent=active?'±'+active.a+' g / ±'+active.g+' °/s':'—';
@@ -49,13 +49,13 @@ function settle(){
   if(pending){clearTimeout(pending.timer);pending=null;reflect();}
 }
 function receive(line,obj){
-  if(serial!==obj||obj.closed)return;
+  if(connection!==obj||obj.closed)return;
   const p=S.parse(line);if(!p)return;
   if(p.k==='D'){if(mode==='live')packet(p);return;}
   if(!pending||p.id!==pending.id)return;
   const op=pending.op,wanted=pending.wanted;settle();
   if(p.k==='ERR'){
-    if(op==='GET')end(p.code==='IMU'?'開發板找不到內建 IMU。請確認板型為 Sense，並重新插拔。':'韌體回覆錯誤：'+p.code,true);
+    if(op==='GET')end(p.code==='IMU'?'開發板找不到內建 IMU。請確認板型為 Sense 或 Sense Plus，並重新插拔。':'韌體回覆錯誤：'+p.code,true);
     else status('量程未套用：'+p.code+'。請確認連線後重試。',true);
     return;
   }
@@ -68,19 +68,25 @@ function receive(line,obj){
   reflect();
 }
 async function send(op){
-  const obj=serial;
-  if(!obj?.port.writable||pending)return;
-  const id=next++, a=Number(el.a.value),g=Number(el.g.value);
+  const obj=connection;
+  if(!obj||obj.closed||pending)return;
+  const id=next; next=(next%65535)+1;
+  const a=Number(el.a.value),g=Number(el.g.value);
   const timer=setTimeout(()=>{
     if(pending?.id!==id)return;
     settle();
-    if(op==='GET')end('沒有收到韌體回覆。確認開發板已上傳附帶韌體，並關閉 Arduino 序列監控視窗。',true);
+    if(op==='GET')end('沒有收到韌體回覆。確認開發板已上傳附帶新版韌體；若使用 USB，請關閉 Arduino 序列監控視窗。',true);
     else status('量程確認逾時。收到下一筆資料時會顯示裝置實際量程。',true);
   },op==='GET'?3500:2000);
   pending={id,timer,op,wanted:{a,g}};reflect();
+  const cmd=op+','+id+(op==='SET'?','+a+','+g:'');
+  const enc=new TextEncoder();
   let writer;
-  try{writer=obj.port.writable.getWriter();await writer.write(new TextEncoder().encode(op+','+id+(op==='SET'?','+a+','+g:'')+'\n'));}
-  catch(e){if(serial===obj){settle();end('序列埠寫入失敗，請重新連線。',true);}}
+  try{
+    if(obj.kind==='BLE')await obj.command.writeValueWithResponse(enc.encode(cmd));
+    else {writer=obj.port.writable.getWriter();await writer.write(enc.encode(cmd+'\n'));}
+  }
+  catch(e){if(connection===obj){settle();end((obj.kind==='BLE'?'藍牙':'序列埠')+'寫入失敗，請重新連線。',true);}}
   finally{if(writer)writer.releaseLock();}
 }
 async function read(obj){
@@ -94,12 +100,17 @@ async function read(obj){
       for(const l of lines)receive(l,obj);
     }
   }catch(e){message='序列埠讀取中斷，請重新連線。';}
-  finally{obj.reader?.releaseLock();obj.reader=null;if(!obj.closed&&serial===obj)end(message,true);}
+  finally{obj.reader?.releaseLock();obj.reader=null;if(!obj.closed&&connection===obj)end(message,true);}
 }
 async function end(message='已中斷。可重新連線或切換到模擬。',bad=false){
-  attempt++;clearInterval(ticker);ticker=null;const old=serial;serial=null;
+  attempt++;clearInterval(ticker);ticker=null;const old=connection;connection=null;
   if(old)old.closed=true;settle();mode='off';active=null;reflect();status(message,bad);
-  if(old){try{await old.reader?.cancel();}catch(e){}try{await old.done;}catch(e){}try{await old.port.close();}catch(e){}}
+  if(old?.kind==='BLE'){
+    old.device.removeEventListener('gattserverdisconnected',old.lost);
+    old.data?.removeEventListener('characteristicvaluechanged',old.onData);
+    old.ack?.removeEventListener('characteristicvaluechanged',old.onAck);
+    old.device.gatt.disconnect();
+  }else if(old){try{await old.reader?.cancel();}catch(e){}try{await old.done;}catch(e){}try{await old.port.close();}catch(e){}}
 }
 el.connect.onclick=async()=>{
   if(!navigator.serial){status('這個瀏覽器不支援 Web Serial。用桌面 Chrome 或 Edge 在獨立分頁開啟。',true);return;}
@@ -111,12 +122,54 @@ el.connect.onclick=async()=>{
     try{await port.setSignals({dataTerminalReady:true});}catch(e){if(token===attempt)status('無法設定 USB 控制訊號，嘗試讀取資料…');}
     if(token!==attempt){await port.close();return;}
     resetData();
-    const obj={port,reader:null,closed:false};serial=obj;obj.done=read(obj);
+    const obj={kind:'USB',port,reader:null,closed:false};connection=obj;obj.done=read(obj);
     status('等待 XIAO 韌體回覆…');send('GET');
   }catch(e){if(token===attempt&&mode==='wait')end(e.name==='NotFoundError'?'未選擇序列埠。':'開啟序列埠失敗。請關閉占用連接埠的程式後再試。',e.name!=='NotFoundError');}
 };
+el.ble.onclick=async()=>{
+  if(!navigator.bluetooth){status('此環境不支援 Web Bluetooth。請用 Mac 或 Windows 的桌面 Chrome，直接開啟 HTTPS 網址。',true);return;}
+  const token=++attempt;mode='wait';reflect();status('正在搜尋 XIAO IMU…');
+  try{
+    const ids=IMUBLE.ids;
+    const device=await navigator.bluetooth.requestDevice({filters:[{services:[ids.service]}]});
+    if(token!==attempt)return;
+    const obj={kind:'BLE',device,closed:false};
+    const current=()=>token===attempt&&connection===obj;
+    obj.lost=()=>{if(current())end('藍牙裝置已中斷，請重新連線。',true);};
+    device.addEventListener('gattserverdisconnected',obj.lost);
+    connection=obj;
+    const server=await device.gatt.connect();
+    if(!current()){
+      if(connection?.device!==device)device.gatt.disconnect();
+      return;
+    }
+    const svc=await server.getPrimaryService(ids.service);
+    if(!current())return;
+    obj.ack=await svc.getCharacteristic(ids.ack);
+    if(!current())return;
+    obj.data=await svc.getCharacteristic(ids.data);
+    if(!current())return;
+    obj.command=await svc.getCharacteristic(ids.command);
+    if(!current())return;
+    const decoder=new TextDecoder();
+    obj.onData=e=>{const line=IMUBLE.dataLine(e.target.value);if(line)receive(line,obj);};
+    obj.onAck=e=>receive(decoder.decode(e.target.value),obj);
+    obj.ack.addEventListener('characteristicvaluechanged',obj.onAck);
+    obj.data.addEventListener('characteristicvaluechanged',obj.onData);
+    await obj.ack.startNotifications();
+    if(!current())return;
+    await obj.data.startNotifications();
+    if(!current())return;
+    resetData();status('等待 XIAO 韌體回覆…');send('GET');
+  }catch(e){
+    if(token===attempt&&mode==='wait'){
+      const cancelled=e.name==='NotFoundError';
+      end(cancelled?'未選擇藍牙裝置。請確認板子有供電並已燒錄新版韌體。':'無法連上 XIAO。確認藍牙已開啟且裝置未被其他頁面連線。',!cancelled);
+    }
+  }
+};
 el.disconnect.onclick=()=>end();
-navigator.serial?.addEventListener('disconnect',e=>{if(e.target===serial?.port)end('USB 裝置已拔除。',true);});
+navigator.serial?.addEventListener('disconnect',e=>{if(e.target===connection?.port)end('USB 裝置已拔除。',true);});
 el.demo.onclick=()=>{
   resetData();mode='demo';showRange(4,500,true);reflect();status('正在使用模擬資料，量程切換不會寫入硬體。');
   let t=0;
@@ -137,7 +190,7 @@ el.zero.onclick=()=>{E.zero();phase('速度已手動歸零。');};
 el.zupt.onchange=()=>{E.zupt=el.zupt.checked;};
 el.pause.onclick=()=>{paused=paused?null:samples.slice();reflect();dirty=true;};
 el.window.onchange=()=>{dirty=true;};document.querySelectorAll('.axis').forEach(a=>a.onchange=()=>{dirty=true;});
-setInterval(()=>{if(mode==='live'&&performance.now()-rx>2500&&!pending){phase('暫未收到新資料。請檢查 USB 和開發板。');}},500);
+setInterval(()=>{if(mode==='live'&&performance.now()-rx>2500&&!pending){phase('暫未收到新資料。請檢查連線和開發板供電。');}},500);
 el.csv.onclick=()=>{
   const csv=['elapsed_s,board_ax_m_s2,board_ay_m_s2,board_az_m_s2,aligned_vx_m_s,aligned_vy_m_s,aligned_vz_m_s,acc_range_g,gyro_range_dps,near_clip,segment_break'];
   for(const s of samples)csv.push([s.t.toFixed(3),...s.a.map(x=>x.toFixed(5)),...(s.v?s.v.map(x=>x.toFixed(5)):['','','']),s.ar,s.gr,Number(s.clip),Number(s.b)].join(','));

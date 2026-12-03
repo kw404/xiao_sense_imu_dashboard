@@ -1,0 +1,13 @@
+const assert=require('node:assert/strict');
+const {ids,dataLine}=require('../imu-ble.js');
+const IMU=require('../imu-core.js');
+const buf=new ArrayBuffer(23), v=new DataView(buf,2,19);
+v.setUint32(0,0xffffffff,true);
+v.setUint8(4,16);v.setUint16(5,2000,true);
+[-32768,-123,17,123,32000,32767].forEach((x,i)=>v.setInt16(7+i*2,x,true));
+const line=dataLine(v), packet=IMU.parse(line);
+assert.equal(line,'D,4294967295,16,2000,-32768,-123,17,123,32000,32767');
+assert.deepEqual([packet.t,packet.a,packet.g],[4294967295,16,2000]);
+assert.equal(dataLine(new DataView(new ArrayBuffer(20))),'');
+assert.equal(new Set(Object.values(ids)).size,4);
+console.log('BLE binary frame, offset, signed values, ranges and rollover passed.');
